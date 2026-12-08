@@ -1,0 +1,56 @@
+== GAP-01 S3 encryption
+"aws:kms"
+== GAP-02 DynamoDB key
+"KMS"
+== GAP-03 TLS-only policy
+aws:SecureTransport
+== GAP-04 versioning
+"Enabled"
+== GAP-05 Lambda subnets
+[
+    "subnet-0b1bab90a609ba4c8",
+    "subnet-01088d81af70893f5"
+]
+== GAP-06 concurrency, tracing, DLQ
+{
+    "ReservedConcurrentExecutions": 10
+}
+{
+    "Tracing": "Active",
+    "DLQ": "arn:aws:sqs:us-east-2:830393774196:acme-health-intake-dlq-1cf86ced"
+}
+== GAP-07 Lambda actions
+[
+    [
+        "dynamodb:PutItem"
+    ],
+    [
+        "s3:PutObject"
+    ],
+    [
+        "kms:GenerateDataKey",
+        "kms:Decrypt"
+    ],
+    [
+        "sqs:SendMessage"
+    ]
+]
+== GAP-08 access logs, throttling
+{
+    "Logs": "arn:aws:logs:us-east-2:830393774196:log-group:/aws/apigateway/acme-health-intake-1cf86ced",
+    "RatePerSec": 10.0
+}
+== Vault lock
+{
+    "Mode": "GOVERNANCE",
+    "Days": 90
+}
+== KMS rotation
+
+aws: [ERROR]: An error occurred (InvalidArnException) when calling the GetKeyRotationStatus operation: Key Aliases are not supported for this operation.
+== CloudTrail logging
+true
+== KMS rotation (corrected)
+true
+== KMS rotation (corrected)
+true
