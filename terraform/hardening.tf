@@ -122,3 +122,33 @@ resource "aws_cloudwatch_log_group" "api_access" {
   retention_in_days = 365
   kms_key_id        = aws_kms_key.phi.arn
 }
+
+
+######################################################################
+# GAP-07: least-privilege Lambda policy, written as a policy document so
+# the actions can be checked by the policy gate at plan time.
+# HIPAA 164.312(a)(1)
+######################################################################
+
+data "aws_iam_policy_document" "lambda_least_privilege" {
+  statement {
+    sid       = "WriteSubmission"
+    actions   = ["dynamodb:PutItem"]
+    resources = [aws_dynamodb_table.intake.arn]
+  }
+  statement {
+    sid       = "WriteAttachment"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.uploads.arn}/*"]
+  }
+  statement {
+    sid       = "UseAcmeKey"
+    actions   = ["kms:GenerateDataKey", "kms:Decrypt"]
+    resources = [aws_kms_key.phi.arn]
+  }
+  statement {
+    sid       = "SendToDeadLetterQueue"
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.intake_dlq.arn]
+  }
+}
