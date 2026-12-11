@@ -1,0 +1,138 @@
+# .github/workflows/grc-gate.yml
+# Acme Health GRC gate: Plan -> Policy check -> Apply (main only) -> Sign -> Upload.
+name: grc-gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write        # mint the OIDC token (AWS login + keyless signing)
+  contents: read
+  pull-requests: write   # post the gate result on the PR
+
+concurrency:
+  group: grc-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  TF_VAR_aws_region: us-east-2
+  TF_DIR: terraform
+  EVIDENCE_DIR: evidence/run
+  IS_MAIN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  grc-gate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ github.event_name == 'pull_request' && vars.AWS_PLAN_ROLE_ARN || vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: Install Conftest
+        run: |
+          curl -sSL https://github.com/open-policy-agent/conftest/releases/download/v0.71.1/conftest_0.71.1_Linux_x86_64.tar.gz | tar xz conftest
+          sudo mv conftest /usr/local/bin/
+          conftest --version
+
+      - name: Policy unit tests
+        run: conftest verify --policy policies
+
+      - name: Plan
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          mkdir -p "../${EVIDENCE_DIR}"
+          terraform init -input=false
+          terraform validate
+          terraform plan -input=false -no-color -out=tfplan | tee "../${EVIDENCE_DIR}/plan.txt"
+          terraform show -json tfplan > "../${EVIDENCE_DIR}/plan.json"
+
+      - name: Policy check
+        id: gate
+        run: bash scripts/policy-gate.sh --workspace "${TF_DIR}" --evidence "${EVIDENCE_DIR}"
+
+      - name: Apply
+        id: apply
+        if: env.IS_MAIN == 'true'
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -input=false -no-color tfplan | tee "../${EVIDENCE_DIR}/apply.txt"
+
+      - name: Install Cosign
+        if: steps.apply.outcome == 'success'
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: 'v2.2.4'
+
+      - name: Sign
+        id: sign
+        if: steps.apply.outcome == 'success'
+        env:
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          BUNDLE="evidence-${RUN_ID}-${SHA}.tar.gz"
+          tar czf "$BUNDLE" -C "$EVIDENCE_DIR" .
+          sha256sum "$BUNDLE" | awk '{print $1}' > "$BUNDLE.sha256"
+          cosign sign-blob --yes --bundle "$BUNDLE.sig.bundle" "$BUNDLE"
+          echo "bundle=$BUNDLE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload
+        if: steps.sign.outcome == 'success'
+        env:
+          VAULT: ${{ vars.EVIDENCE_VAULT }}
+          BUNDLE: ${{ steps.sign.outputs.bundle }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          PREFIX="runs/${RUN_ID}"
+          for f in "$BUNDLE" "$BUNDLE.sha256" "$BUNDLE.sig.bundle"; do
+            aws s3 cp "$f" "s3://${VAULT}/${PREFIX}/$f"
+          done
+          VERSION_ID=$(aws s3api head-object --bucket "$VAULT" --key "${PREFIX}/${BUNDLE}" --query VersionId --output text)
+          RETAIN=$(aws s3api get-object-retention --bucket "$VAULT" --key "${PREFIX}/${BUNDLE}" --query Retention.RetainUntilDate --output text)
+          cat > receipt.json <<EOF
+          {"run_id":"${RUN_ID}","commit":"${SHA}","vault":"${VAULT}","bundle_key":"${PREFIX}/${BUNDLE}","version_id":"${VERSION_ID}","sha256":"$(cat "$BUNDLE.sha256")","retain_until":"${RETAIN}"}
+          EOF
+          aws s3 cp receipt.json "s3://${VAULT}/${PREFIX}/receipt.json"
+          echo "Evidence stored: s3://${VAULT}/${PREFIX}/ (locked until ${RETAIN})" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grc-evidence-${{ github.run_id }}
+          path: |
+            evidence/run/
+            evidence-*.tar.gz*
+            receipt.json
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Comment on PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const gate = '${{ steps.gate.outcome }}';
+            const icon = gate === 'success' ? '✅' : '❌';
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number,
+              body: `### ${icon} HIPAA policy gate: ${gate}\nRun: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}\nFailures (if any) are listed in the **Policy check** step log. Apply runs only after merge to \`main\`.`
+            });
