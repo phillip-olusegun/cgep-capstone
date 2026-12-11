@@ -17,35 +17,7 @@ resource "aws_dynamodb_table" "intake" {
 # GAP-07: least privilege. Only the actions handler.py actually calls.
 # HIPAA 164.312(a)(1) access control
 resource "aws_iam_role_policy" "lambda_inline" {
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid      = "WriteSubmission"
-        Effect   = "Allow"
-        Action   = ["dynamodb:PutItem"]
-        Resource = aws_dynamodb_table.intake.arn
-      },
-      {
-        Sid      = "WriteAttachment"
-        Effect   = "Allow"
-        Action   = ["s3:PutObject"]
-        Resource = "${aws_s3_bucket.uploads.arn}/*"
-      },
-      {
-        Sid      = "UseAcmeKey"
-        Effect   = "Allow"
-        Action   = ["kms:GenerateDataKey", "kms:Decrypt"]
-        Resource = aws_kms_key.phi.arn
-      },
-      {
-        Sid      = "SendToDeadLetterQueue"
-        Effect   = "Allow"
-        Action   = ["sqs:SendMessage"]
-        Resource = aws_sqs_queue.intake_dlq.arn
-      }
-    ]
-  })
+  policy = data.aws_iam_policy_document.lambda_least_privilege.json
 }
 
 # GAP-05: run inside the starter's private subnets.
